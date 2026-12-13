@@ -85,7 +85,7 @@ struct ContentView: View {
                 }
 
                 Section {
-                    Text("只测 Cloudflare 官方 IP 段。快速模式随机取样约 120 个 IP，每次不同；全样本测全部约 5956 个。验证域名只保留能通该域名的 IP（WS 节点回 400 算通）。结果按下载速度排序。")
+                    Text("只测 Cloudflare 官方 IP 段。快速模式随机取样约 120 个 IP，每次不同；全样本测全部约 5956 个。每个 IP 先测 443 端口 TCP 延迟，再做 TLS 握手测试（握手不通的直接淘汰），验证域名只保留能通该域名的 IP（WS 节点回 400 算通）。结果按下载速度排序。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -98,6 +98,9 @@ struct ContentView: View {
         var parts: [String] = []
         if !r.colo.isEmpty { parts.append(r.colo) }
         parts.append(String(format: "延迟 %.0f ms", r.latencyMs))
+        if let t = r.tlsMs {
+            parts.append(String(format: "TLS %.0f ms", t))
+        }
         if let s = r.speedMBps {
             parts.append(String(format: "%.1f MB/s", s))
         }

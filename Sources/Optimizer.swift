@@ -8,6 +8,7 @@ struct IPResult: Identifiable, Sendable {
     var ip: String
     var colo: String
     var latencyMs: Double
+    var tlsMs: Double? = nil
     var speedMBps: Double? = nil
     var sniStatus: Int? = nil
 }
@@ -124,14 +125,17 @@ func tcpLatency(ip: String, timeout: TimeInterval = 2) async -> Double? {
 }
 
 /// One TLS HTTP request to `ip`:443 with the given SNI, returning the raw response
-/// (headers + body) or nil. Stops early once `maxBytes` have been received.
+/// (headers + body) and the TLS handshake time in ms, or nil data on failure.
+/// Stops early once `maxBytes` have been received.
 final class TLSRequest {
     private let conn: NWConnection
     private let queue = DispatchQueue(label: "cf.tls-request")
     private let maxBytes: Int
     private var buffer = Data()
     private var finished = false
-    private var continuation: CheckedContinuation<Data?, Never>?
+    private var startTime: Date?
+    private var handshakeMs: Double?
+    private var continuation: CheckedContinuation<(Data?, Double?), Never>?
 
     init(ip: String, sni: String, maxBytes: Int) {
         let tlsOptions = NWProtocolTLS.Options()
@@ -142,12 +146,17 @@ final class TLSRequest {
         self.maxBytes = maxBytes
     }
 
-    func run(request: String, timeout: TimeInterval) async -> Data? {
+    func run(request: String, timeout: TimeInterval) async -> (Data?, Double?) {
         await withCheckedContinuation { cont in
             self.continuation = cont
+            self.startTime = Date()
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
+                    // .ready on a TLS connection means the handshake completed.
+                    if let start = self.startTime {
+                        self.handshakeMs = Date().timeIntervalSince(start) * 1000
+                    }
                     self.send(request)
                 case .failed, .cancelled:
                     self.finish(self.buffer.isEmpty ? nil : self.buffer)
@@ -194,19 +203,20 @@ final class TLSRequest {
         finished = true
         conn.stateUpdateHandler = nil
         conn.cancel()
-        continuation?.resume(returning: result)
+        continuation?.resume(returning: (result, handshakeMs))
         continuation = nil
     }
 }
 
-/// HTTPS GET to `ip` with SNI/Host, returning (status, body) or nil.
-func httpsGet(ip: String, sni: String, host: String, path: String, timeout: TimeInterval = 5) async -> (status: Int, body: Data)? {
+/// HTTPS GET to `ip` with SNI/Host, returning (status, body, TLS handshake ms) or nil.
+func httpsGet(ip: String, sni: String, host: String, path: String, timeout: TimeInterval = 5) async -> (status: Int, body: Data, handshakeMs: Double?)? {
     let request = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\nUser-Agent: cf-opt-ip-ios\r\n\r\n"
     let req = TLSRequest(ip: ip, sni: sni, maxBytes: 256 * 1024)
-    guard let raw = await req.run(request: request, timeout: timeout), !raw.isEmpty else {
+    let (raw, handshakeMs) = await req.run(request: request, timeout: timeout)
+    guard let raw, !raw.isEmpty, let parsed = parseHTTPResponse(raw) else {
         return nil
     }
-    return parseHTTPResponse(raw)
+    return (parsed.status, parsed.body, handshakeMs)
 }
 
 func parseHTTPResponse(_ raw: Data) -> (status: Int, body: Data)? {
@@ -230,7 +240,8 @@ func downloadSpeed(ip: String, bytes: Int = 10_000_000, timeout: TimeInterval = 
     let request = "GET \(path) HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\nUser-Agent: cf-opt-ip-ios\r\n\r\n"
     let req = TLSRequest(ip: ip, sni: "speed.cloudflare.com", maxBytes: bytes + 65536)
     let start = Date()
-    guard let raw = await req.run(request: request, timeout: timeout), !raw.isEmpty else {
+    let (raw, _) = await req.run(request: request, timeout: timeout)
+    guard let raw, !raw.isEmpty else {
         return nil
     }
     let elapsed = Date().timeIntervalSince(start)
@@ -243,20 +254,24 @@ func downloadSpeed(ip: String, bytes: Int = 10_000_000, timeout: TimeInterval = 
 
 // MARK: - Probe helpers
 
-/// Probe one IP: TCP latency + colo from cdn-cgi/trace. Nil if TCP connect fails.
+/// Probe one IP: TCP connect latency to 443, then a TLS handshake test on 443
+/// (SNI speed.cloudflare.com) that also fetches colo from cdn-cgi/trace.
+/// Nil if TCP fails or the TLS handshake fails — an IP where TLS to 443 does
+/// not work is useless for a VLESS+WS+TLS node even if bare TCP connects.
 func probe(ip: String) async -> IPResult? {
     guard let latency = await tcpLatency(ip: ip) else { return nil }
+    guard let resp = await httpsGet(ip: ip, sni: "speed.cloudflare.com", host: "speed.cloudflare.com", path: "/cdn-cgi/trace") else {
+        return nil
+    }
     var colo = ""
-    if let resp = await httpsGet(ip: ip, sni: "speed.cloudflare.com", host: "speed.cloudflare.com", path: "/cdn-cgi/trace") {
-        let text = String(decoding: resp.body, as: UTF8.self)
-        for line in text.split(separator: "\n") {
-            if line.hasPrefix("colo=") {
-                colo = String(line.dropFirst("colo=".count)).trimmingCharacters(in: .whitespaces)
-                break
-            }
+    let text = String(decoding: resp.body, as: UTF8.self)
+    for line in text.split(separator: "\n") {
+        if line.hasPrefix("colo=") {
+            colo = String(line.dropFirst("colo=".count)).trimmingCharacters(in: .whitespaces)
+            break
         }
     }
-    return IPResult(ip: ip, colo: colo, latencyMs: latency)
+    return IPResult(ip: ip, colo: colo, latencyMs: latency, tlsMs: resp.handshakeMs)
 }
 
 /// SNI check: does this IP serve `domain`? Returns the HTTP status, nil on failure.
