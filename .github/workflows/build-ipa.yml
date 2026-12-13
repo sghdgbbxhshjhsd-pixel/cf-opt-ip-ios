@@ -34,11 +34,16 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-      - name: Package unsigned IPA
+      - name: Package IPA
         run: |
           rm -rf Payload CFOptIP.ipa
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/CFOptIP.app Payload/
+          # Ad-hoc sign before packaging. A fully unsigned binary has no
+          # LC_CODE_SIGNATURE and cert-signing tools reject it as
+          # "main executable unusable"; an ad-hoc signature gives them a
+          # structure to replace. SideStore re-signs either way.
+          codesign --force --deep --sign - Payload/CFOptIP.app
           zip -r CFOptIP.ipa Payload
           ls -lh CFOptIP.ipa
 
