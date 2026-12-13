@@ -17,20 +17,6 @@ enum ScanMode: String, CaseIterable {
     case full = "全样本"
 }
 
-enum RegionFilter: String, CaseIterable {
-    case all = "全部"
-    case apac = "亚太"
-
-    var colos: Set<String> {
-        switch self {
-        case .all:
-            return []
-        case .apac:
-            return ["HKG", "SIN", "NRT", "HND", "KIX", "ICN"]
-        }
-    }
-}
-
 // MARK: - CIDR sampling (official Cloudflare ranges only, same rules as cf-opt-ip)
 
 func parseCIDR(_ cidr: String) -> (base: UInt32, bits: Int)? {
@@ -330,9 +316,9 @@ final class Optimizer: ObservableObject {
 
     private var task: Task<Void, Never>? = nil
 
-    func start(mode: ScanMode, domain: String, region: RegionFilter) {
+    func start(mode: ScanMode, domain: String) {
         task?.cancel()
-        task = Task { await run(mode: mode, domain: domain, region: region) }
+        task = Task { await run(mode: mode, domain: domain) }
     }
 
     func stop() {
@@ -354,7 +340,7 @@ final class Optimizer: ObservableObject {
         return cidrs
     }
 
-    private func run(mode: ScanMode, domain: String, region: RegionFilter) async {
+    private func run(mode: ScanMode, domain: String) async {
         isRunning = true
         results = []
         best = nil
@@ -390,14 +376,14 @@ final class Optimizer: ObservableObject {
         }
         if Task.isCancelled { return }
 
+        // No colo/region filtering: latency and speed are measured from this
+        // network, so ranking already accounts for distance and routing.
+        // Filtering would only throw away candidates, especially in quick mode.
         var candidates = probedOptional.compactMap { $0 }
-        if region != .all {
-            candidates = candidates.filter { region.colos.contains($0.colo) }
-        }
         candidates.sort { $0.latencyMs < $1.latencyMs }
 
         if candidates.isEmpty {
-            errorText = "没有可用 IP，换个网络或地区再试"
+            errorText = "没有可用 IP，换个网络再试"
             statusText = ""
             return
         }

@@ -5,7 +5,6 @@ struct ContentView: View {
     @StateObject private var optimizer = Optimizer()
     @State private var domain = "rncdn.10jqka.de5.net"
     @State private var mode: ScanMode = .quick
-    @State private var region: RegionFilter = .all
     @State private var copied = false
 
     var body: some View {
@@ -24,11 +23,6 @@ struct ContentView: View {
                             Text(m.rawValue).tag(m)
                         }
                     }
-                    Picker("地区", selection: $region) {
-                        ForEach(RegionFilter.allCases, id: \.self) { r in
-                            Text(r.rawValue).tag(r)
-                        }
-                    }
                 }
 
                 Section {
@@ -39,7 +33,7 @@ struct ContentView: View {
                     } else {
                         Button("开始优选") {
                             copied = false
-                            optimizer.start(mode: mode, domain: domain, region: region)
+                            optimizer.start(mode: mode, domain: domain)
                         }
                     }
                     if !optimizer.statusText.isEmpty {
@@ -97,9 +91,6 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("CF优选")
-            .onChange(of: mode) { newMode in
-                region = newMode == .quick ? .all : .apac
-            }
         }
     }
 
