@@ -3,19 +3,42 @@ import Network
 
 // MARK: - Models
 
-struct IPResult: Identifiable, Sendable {
-    let id = UUID()
+struct IPResult: Identifiable, Sendable, Codable {
+    var id = UUID()
     var ip: String
     var colo: String
     var latencyMs: Double
+    var minLatencyMs: Double
+    var jitterMs: Double
+    var lossPercent: Double
     var tlsMs: Double? = nil
     var speedMBps: Double? = nil
     var sniStatus: Int? = nil
 }
 
 enum ScanMode: String, CaseIterable {
-    case quick = "快速"
-    case full = "全样本"
+    case quick = "快速扫描"
+    case full = "高覆盖"
+}
+
+/// All user-configurable scan options, mirroring the desktop toolkit's panel.
+struct ScanConfig {
+    var mode: ScanMode = .quick
+    var samplesPerRange: Int = 20      // quick mode: random IPs per official CIDR
+    var port: Int = 443
+    var timeoutMs: Int = 600           // per TCP probe timeout
+    var probesPerIP: Int = 5           // TCP probes per IP, for jitter/loss
+    var concurrency: Int = 60
+    var lossCapPercent: Int = 20       // filter out above this loss
+    var latencyCapMs: Int = 0          // 0 = unlimited
+    var domainValidation: Bool = true
+    var domain: String = "rncdn.10jqka.de5.net"
+    var validationPath: String = "/"
+    var validationCandidates: Int = 100
+    var speedCandidates: Int = 10
+    var speedDataMB: Int = 20
+    var speedDurationSec: Int = 12
+    var speedConcurrency: Int = 1
 }
 
 // MARK: - CIDR sampling (official Cloudflare ranges only, same rules as cf-opt-ip)
@@ -35,8 +58,8 @@ func ipString(_ v: UInt32) -> String {
 }
 
 /// Quick mode: random `perCIDR` IPs from each official CIDR (random /24 + random host).
-/// Different every run, about 120 IPs total. Mirrors cf-opt-ip --quick / iSH script.
-func sampleQuick(cidrs: [String], perCIDR: Int = 8) -> [String] {
+/// Different every run. Mirrors cf-opt-ip quick mode / iSH script.
+func sampleQuick(cidrs: [String], perCIDR: Int) -> [String] {
     var result: [String] = []
     var seen = Set<String>()
     for cidr in cidrs {
@@ -94,10 +117,12 @@ func sampleFull(cidrs: [String]) -> [String] {
 // MARK: - Networking (Network framework: connect to an IP with a chosen SNI)
 
 /// TCP connect latency in milliseconds, nil on failure or timeout.
-func tcpLatency(ip: String, timeout: TimeInterval = 2) async -> Double? {
+func tcpLatency(ip: String, port: Int, timeout: TimeInterval) async -> Double? {
     await withCheckedContinuation { continuation in
         let queue = DispatchQueue(label: "cf.tcp-probe")
-        let conn = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: 443)!, using: .tcp)
+        let conn = NWConnection(host: NWEndpoint.Host(ip),
+                                port: NWEndpoint.Port(rawValue: UInt16(clamping: port))!,
+                                using: .tcp)
         let start = Date()
         var resumed = false
         func finish(_ value: Double?) {
@@ -124,7 +149,7 @@ func tcpLatency(ip: String, timeout: TimeInterval = 2) async -> Double? {
     }
 }
 
-/// One TLS HTTP request to `ip`:443 with the given SNI, returning the raw response
+/// One TLS HTTP request to `ip`:port with the given SNI, returning the raw response
 /// (headers + body) and the TLS handshake time in ms, or nil data on failure.
 /// Stops early once `maxBytes` have been received.
 final class TLSRequest {
@@ -137,12 +162,14 @@ final class TLSRequest {
     private var handshakeMs: Double?
     private var continuation: CheckedContinuation<(Data?, Double?), Never>?
 
-    init(ip: String, sni: String, maxBytes: Int) {
+    init(ip: String, port: Int, sni: String, maxBytes: Int) {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, sni)
         let tcpOptions = NWProtocolTCP.Options()
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-        self.conn = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: 443)!, using: params)
+        self.conn = NWConnection(host: NWEndpoint.Host(ip),
+                                 port: NWEndpoint.Port(rawValue: UInt16(clamping: port))!,
+                                 using: params)
         self.maxBytes = maxBytes
     }
 
@@ -209,9 +236,9 @@ final class TLSRequest {
 }
 
 /// HTTPS GET to `ip` with SNI/Host, returning (status, body, TLS handshake ms) or nil.
-func httpsGet(ip: String, sni: String, host: String, path: String, timeout: TimeInterval = 5) async -> (status: Int, body: Data, handshakeMs: Double?)? {
+func httpsGet(ip: String, port: Int, sni: String, host: String, path: String, timeout: TimeInterval = 5) async -> (status: Int, body: Data, handshakeMs: Double?)? {
     let request = "GET \(path) HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\nUser-Agent: cf-opt-ip-ios\r\n\r\n"
-    let req = TLSRequest(ip: ip, sni: sni, maxBytes: 256 * 1024)
+    let req = TLSRequest(ip: ip, port: port, sni: sni, maxBytes: 256 * 1024)
     let (raw, handshakeMs) = await req.run(request: request, timeout: timeout)
     guard let raw, !raw.isEmpty, let parsed = parseHTTPResponse(raw) else {
         return nil
@@ -233,12 +260,10 @@ func parseHTTPResponse(_ raw: Data) -> (status: Int, body: Data)? {
 }
 
 /// Download speed in MB/s through `ip` (SNI/Host speed.cloudflare.com), nil on failure.
-/// Downloads up to `bytes` with a time cap, matching cf-opt-ip's speed test idea
-/// (smaller payload than desktop to save phone data).
-func downloadSpeed(ip: String, bytes: Int = 10_000_000, timeout: TimeInterval = 15) async -> Double? {
+func downloadSpeed(ip: String, port: Int, bytes: Int, timeout: TimeInterval) async -> Double? {
     let path = "/__down?bytes=\(bytes)"
     let request = "GET \(path) HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\nUser-Agent: cf-opt-ip-ios\r\n\r\n"
-    let req = TLSRequest(ip: ip, sni: "speed.cloudflare.com", maxBytes: bytes + 65536)
+    let req = TLSRequest(ip: ip, port: port, sni: "speed.cloudflare.com", maxBytes: bytes + 65536)
     let start = Date()
     let (raw, _) = await req.run(request: request, timeout: timeout)
     guard let raw, !raw.isEmpty else {
@@ -254,13 +279,33 @@ func downloadSpeed(ip: String, bytes: Int = 10_000_000, timeout: TimeInterval = 
 
 // MARK: - Probe helpers
 
-/// Probe one IP: TCP connect latency to 443, then a TLS handshake test on 443
-/// (SNI speed.cloudflare.com) that also fetches colo from cdn-cgi/trace.
-/// Nil if TCP fails or the TLS handshake fails — an IP where TLS to 443 does
-/// not work is useless for a VLESS+WS+TLS node even if bare TCP connects.
-func probe(ip: String) async -> IPResult? {
-    guard let latency = await tcpLatency(ip: ip) else { return nil }
-    guard let resp = await httpsGet(ip: ip, sni: "speed.cloudflare.com", host: "speed.cloudflare.com", path: "/cdn-cgi/trace") else {
+/// Probe one IP: `probesPerIP` TCP connects to the port for latency/jitter/loss,
+/// then a TLS handshake test (SNI speed.cloudflare.com) that also fetches colo.
+/// Nil if loss/latency caps are exceeded or the TLS handshake fails — an IP where
+/// TLS does not work is useless for a VLESS+WS+TLS node even if bare TCP connects.
+func probe(ip: String, config: ScanConfig) async -> IPResult? {
+    let timeout = Double(config.timeoutMs) / 1000.0
+    let allowedFailures = Int(Double(config.lossCapPercent) / 100.0 * Double(config.probesPerIP))
+    var latencies: [Double] = []
+    var failures = 0
+    for _ in 0..<max(1, config.probesPerIP) {
+        if let lat = await tcpLatency(ip: ip, port: config.port, timeout: timeout) {
+            latencies.append(lat)
+        } else {
+            failures += 1
+            if failures > allowedFailures { return nil }
+        }
+    }
+    if latencies.isEmpty { return nil }
+    let loss = Double(failures) / Double(max(1, config.probesPerIP)) * 100
+    let avg = latencies.reduce(0, +) / Double(latencies.count)
+    if config.latencyCapMs > 0 && avg > Double(config.latencyCapMs) { return nil }
+    let minLat = latencies.min() ?? avg
+    let variance = latencies.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(latencies.count)
+    let jitter = variance.squareRoot()
+
+    guard let resp = await httpsGet(ip: ip, port: config.port, sni: "speed.cloudflare.com",
+                                     host: "speed.cloudflare.com", path: "/cdn-cgi/trace") else {
         return nil
     }
     var colo = ""
@@ -271,13 +316,14 @@ func probe(ip: String) async -> IPResult? {
             break
         }
     }
-    return IPResult(ip: ip, colo: colo, latencyMs: latency, tlsMs: resp.handshakeMs)
+    return IPResult(ip: ip, colo: colo, latencyMs: avg, minLatencyMs: minLat,
+                    jitterMs: jitter, lossPercent: loss, tlsMs: resp.handshakeMs)
 }
 
-/// SNI check: does this IP serve `domain`? Returns the HTTP status, nil on failure.
+/// SNI check: does this IP serve `domain` at `path`? Returns the HTTP status, nil on failure.
 /// 200/301/302/400 count as pass (a WS node answers 400 to GET /), same as cf-opt-ip.
-func sniCheck(ip: String, domain: String) async -> Int? {
-    let resp = await httpsGet(ip: ip, sni: domain, host: domain, path: "/")
+func sniCheck(ip: String, domain: String, path: String, port: Int) async -> Int? {
+    let resp = await httpsGet(ip: ip, port: port, sni: domain, host: domain, path: path)
     return resp?.status
 }
 
@@ -321,25 +367,66 @@ func mapConcurrent<T, R>(_ items: [T], limit: Int, _ work: @escaping (T) async -
 
 // MARK: - Optimizer
 
+private struct SavedResult: Codable {
+    var date: Date
+    var candidateCount: Int
+    var qualifiedCount: Int
+    var results: [IPResult]
+}
+
 @MainActor
 final class Optimizer: ObservableObject {
     @Published var isRunning = false
     @Published var statusText = ""
+    @Published var stageText = ""
+    @Published var progress: Double? = nil
     @Published var results: [IPResult] = []
     @Published var best: IPResult? = nil
     @Published var errorText: String? = nil
+    @Published var candidateCount = 0
+    @Published var qualifiedCount = 0
+    @Published var lowestLatencyMs: Double? = nil
+    @Published var bestSpeedMBps: Double? = nil
+    @Published var lastSavedDate: Date? = nil
 
     private var task: Task<Void, Never>? = nil
+    private let saveKey = "cf-opt-ip-last-result-v1"
 
-    func start(mode: ScanMode, domain: String) {
+    func start(config: ScanConfig) {
         task?.cancel()
-        task = Task { await run(mode: mode, domain: domain) }
+        task = Task { await run(config: config) }
     }
 
     func stop() {
         task?.cancel()
         isRunning = false
+        stageText = ""
+        progress = nil
         statusText = "已停止"
+    }
+
+    func loadLastResult() {
+        guard results.isEmpty,
+              let data = UserDefaults.standard.data(forKey: saveKey),
+              let saved = try? JSONDecoder().decode(SavedResult.self, from: data),
+              !saved.results.isEmpty else { return }
+        results = saved.results
+        best = saved.results.first
+        candidateCount = saved.candidateCount
+        qualifiedCount = saved.qualifiedCount
+        lowestLatencyMs = saved.results.map { $0.latencyMs }.min()
+        bestSpeedMBps = saved.results.compactMap { $0.speedMBps }.max()
+        lastSavedDate = saved.date
+        statusText = "上次结果"
+    }
+
+    private func saveLastResult() {
+        let saved = SavedResult(date: Date(), candidateCount: candidateCount,
+                                qualifiedCount: qualifiedCount, results: results)
+        if let data = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(data, forKey: saveKey)
+            lastSavedDate = saved.date
+        }
     }
 
     private func fetchCIDRs() async throws -> [String] {
@@ -355,14 +442,23 @@ final class Optimizer: ObservableObject {
         return cidrs
     }
 
-    private func run(mode: ScanMode, domain: String) async {
+    private func run(config: ScanConfig) async {
         isRunning = true
         results = []
         best = nil
         errorText = nil
-        defer { isRunning = false }
+        candidateCount = 0
+        qualifiedCount = 0
+        lowestLatencyMs = nil
+        bestSpeedMBps = nil
+        progress = nil
+        defer {
+            isRunning = false
+            progress = nil
+        }
 
-        statusText = "获取 Cloudflare 官方 IP 段…"
+        stageText = "官方网段"
+        statusText = "同步 Cloudflare 官方 IP 段…"
         let cidrs: [String]
         do {
             cidrs = try await fetchCIDRs()
@@ -370,22 +466,30 @@ final class Optimizer: ObservableObject {
             if !Task.isCancelled {
                 errorText = "获取 IP 段失败：\(error.localizedDescription)"
                 statusText = ""
+                stageText = ""
             }
             return
         }
         if Task.isCancelled { return }
 
-        let ips = mode == .quick ? sampleQuick(cidrs: cidrs) : sampleFull(cidrs: cidrs)
-        statusText = "待测 \(ips.count) 个 IP，测延迟中…"
+        let ips = config.mode == .quick
+            ? sampleQuick(cidrs: cidrs, perCIDR: config.samplesPerRange)
+            : sampleFull(cidrs: cidrs)
+        candidateCount = ips.count
 
-        // Probe with bounded concurrency, reporting progress.
+        stageText = "延迟测试"
+        statusText = "待测 \(ips.count) 个 IP，测延迟中…"
+        progress = 0
         let counter = Counter()
         let total = ips.count
-        let probedOptional: [IPResult?] = await mapConcurrent(ips, limit: 50) { ip in
-            let r = await probe(ip: ip)
+        let probedOptional: [IPResult?] = await mapConcurrent(ips, limit: max(1, config.concurrency)) { ip in
+            let r = await probe(ip: ip, config: config)
             let done = counter.increment()
             if done % 10 == 0 || done == total {
-                await MainActor.run { self.statusText = "测延迟 \(done)/\(total)…" }
+                await MainActor.run {
+                    self.statusText = "测延迟 \(done)/\(total)…"
+                    self.progress = total > 0 ? Double(done) / Double(total) : nil
+                }
             }
             return r
         }
@@ -393,60 +497,89 @@ final class Optimizer: ObservableObject {
 
         // No colo/region filtering: latency and speed are measured from this
         // network, so ranking already accounts for distance and routing.
-        // Filtering would only throw away candidates, especially in quick mode.
         var candidates = probedOptional.compactMap { $0 }
         candidates.sort { $0.latencyMs < $1.latencyMs }
+        qualifiedCount = candidates.count
+        lowestLatencyMs = candidates.first?.latencyMs
 
         if candidates.isEmpty {
-            errorText = "没有可用 IP，换个网络再试"
+            errorText = "没有可用 IP，放宽丢包/延迟上限或换个网络再试"
             statusText = ""
+            stageText = ""
             return
         }
 
-        let topN = 10
+        let trimmedDomain = config.domain.trimmingCharacters(in: .whitespaces)
         var validated: [IPResult] = []
-        let trimmedDomain = domain.trimmingCharacters(in: .whitespaces)
-        if trimmedDomain.isEmpty {
-            validated = Array(candidates.prefix(topN))
-        } else {
+        if config.domainValidation && !trimmedDomain.isEmpty {
+            stageText = "域名验证"
             statusText = "验证域名 \(trimmedDomain)…"
-            // Check the lowest-latency 100 candidates in parallel (same cap as cf-opt-ip),
-            // then keep the top N passing by latency.
-            let toCheck = Array(candidates.prefix(100))
-            let checked: [IPResult] = await mapConcurrent(toCheck, limit: 50) { cand in
+            progress = nil
+            let toCheck = Array(candidates.prefix(max(1, config.validationCandidates)))
+            let path = config.validationPath.isEmpty ? "/" : config.validationPath
+            let checked: [IPResult] = await mapConcurrent(toCheck, limit: max(1, config.concurrency)) { cand in
                 var c = cand
-                c.sniStatus = await sniCheck(ip: cand.ip, domain: trimmedDomain)
+                c.sniStatus = await sniCheck(ip: cand.ip, domain: trimmedDomain, path: path, port: config.port)
                 return c
             }
             if Task.isCancelled { return }
             validated = checked
                 .filter { sniPasses($0.sniStatus) }
                 .sorted { $0.latencyMs < $1.latencyMs }
-            validated = Array(validated.prefix(topN))
+            validated = Array(validated.prefix(max(1, config.speedCandidates)))
+        } else {
+            validated = Array(candidates.prefix(max(1, config.speedCandidates)))
         }
 
         if validated.isEmpty {
             errorText = "没有 IP 能通域名 \(trimmedDomain)，换个域名或稍后再试"
             results = candidates
             statusText = ""
+            stageText = ""
             return
         }
 
-        // Speed test sequentially so tests don't share bandwidth.
+        stageText = "下载测速"
         statusText = "测速中…"
+        progress = 0
         var final: [IPResult] = []
-        for (i, var cand) in validated.enumerated() {
-            if Task.isCancelled { return }
-            statusText = "测速 \(i + 1)/\(validated.count)：\(cand.ip)"
-            cand.speedMBps = await downloadSpeed(ip: cand.ip)
-            final.append(cand)
-            results = final.sorted(by: Self.bySpeedThenLatency)
-            best = results.first
+        let speedBytes = max(1, config.speedDataMB) * 1_000_000
+        let speedTimeout = TimeInterval(max(1, config.speedDurationSec))
+        await withTaskGroup(of: IPResult.self) { group in
+            var index = 0
+            func addNext() {
+                guard index < validated.count else { return }
+                let cand = validated[index]
+                index += 1
+                group.addTask {
+                    var c = cand
+                    c.speedMBps = await downloadSpeed(ip: cand.ip, port: config.port,
+                                                      bytes: speedBytes, timeout: speedTimeout)
+                    return c
+                }
+            }
+            for _ in 0..<min(max(1, config.speedConcurrency), validated.count) { addNext() }
+            while let done = await group.next() {
+                if Task.isCancelled { group.cancelAll(); break }
+                final.append(done)
+                results = final.sorted(by: Self.bySpeedThenLatency)
+                best = results.first
+                bestSpeedMBps = final.compactMap { $0.speedMBps }.max()
+                statusText = "测速 \(final.count)/\(validated.count)…"
+                progress = Double(final.count) / Double(validated.count)
+                addNext()
+            }
         }
+        if Task.isCancelled { return }
+
         final.sort(by: Self.bySpeedThenLatency)
         results = final
         best = final.first
-        statusText = "完成"
+        bestSpeedMBps = final.compactMap { $0.speedMBps }.max()
+        stageText = "完成"
+        statusText = "完成 · \(final.count) 个结果"
+        progress = 1
+        saveLastResult()
     }
 
     static func bySpeedThenLatency(_ a: IPResult, _ b: IPResult) -> Bool {
