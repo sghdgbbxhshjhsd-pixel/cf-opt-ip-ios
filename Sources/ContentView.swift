@@ -127,12 +127,33 @@ struct ContentView: View {
                 Stepper("每段抽样：\(config.samplesPerRange) 个",
                         value: $config.samplesPerRange, in: 1...200)
             }
+            if config.mode == .custom {
+                ZStack(alignment: .topLeading) {
+                    if config.customTargets.isEmpty {
+                        Text("104.21.87.236\nrncdn.10jqka.de5.net")
+                            .foregroundColor(.secondary.opacity(0.55))
+                            .font(.system(.body, design: .monospaced))
+                            .padding(.top, 8)
+                            .padding(.leading, 5)
+                    }
+                    TextEditor(text: $config.customTargets)
+                        .frame(minHeight: 96)
+                        .font(.system(.body, design: .monospaced))
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                }
+            }
         } header: {
             Text("取样")
         } footer: {
-            Text(config.mode == .quick
-                 ? "快速扫描：每个官方网段随机抽样，预计约 \(config.samplesPerRange * 15) 个候选（15 段 × 每段 \(config.samplesPerRange)），每次不同。"
-                 : "高覆盖：全部官方网段每个 /24 随机取 1 个，约 5956 个候选，耗时较长，建议把每 IP 探测次数调低。")
+            switch config.mode {
+            case .quick:
+                Text("快速扫描：每个官方网段随机抽样，预计约 \(config.samplesPerRange * 15) 个候选（15 段 × 每段 \(config.samplesPerRange)），每次不同。")
+            case .full:
+                Text("高覆盖：全部官方网段每个 /24 随机取 1 个，约 5956 个候选，耗时较长，建议把每 IP 探测次数调低。")
+            case .custom:
+                Text("每行一个 IP 或域名（可粘贴链接，会自动清理）。域名先解析成 IP 再逐个测；指定目标全部测速、不按丢包/延迟上限淘汰。测速走 speed.cloudflare.com，指定 IP 需是 Cloudflare 边缘 IP 才能测出速度。")
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Darwin
 
 // MARK: - Models
 
@@ -19,6 +20,7 @@ struct IPResult: Identifiable, Sendable, Codable {
 enum ScanMode: String, CaseIterable {
     case quick = "快速扫描"
     case full = "高覆盖"
+    case custom = "指定目标"
 }
 
 /// All user-configurable scan options, mirroring the desktop toolkit's panel.
@@ -39,6 +41,84 @@ struct ScanConfig {
     var speedDataMB: Int = 20
     var speedDurationSec: Int = 12
     var speedConcurrency: Int = 1
+    var customTargets: String = "" // mode=.custom: user-specified IPs/domains, one per line
+}
+
+
+// MARK: - Custom targets (user-specified IPs/domains)
+
+/// Tolerates pasted URLs: https://example.com/path, example.com:443.
+func cleanTarget(_ raw: String) -> String {
+    var t = raw.trimmingCharacters(in: .whitespaces)
+    if let range = t.range(of: "://") {
+        t = String(t[range.upperBound...])
+    }
+    if let idx = t.firstIndex(where: { "/?#".contains($0) }) {
+        t = String(t[..<idx])
+    }
+    if t.filter({ $0 == ":" }).count == 1, let colon = t.firstIndex(of: ":") {
+        t = String(t[..<colon])
+    }
+    return t.trimmingCharacters(in: .whitespaces)
+}
+
+func parseTargets(_ text: String) -> [String] {
+    let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，;；"))
+    return text.components(separatedBy: separators)
+        .map(cleanTarget)
+        .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+}
+
+func isIPAddress(_ s: String) -> Bool {
+    var addr4 = in_addr()
+    var addr6 = in6_addr()
+    return inet_pton(AF_INET, s, &addr4) == 1 || inet_pton(AF_INET6, s, &addr6) == 1
+}
+
+func resolveDomain(_ domain: String) -> [String] {
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    var result: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(domain, nil, &hints, &result) == 0, let first = result else {
+        return []
+    }
+    defer { freeaddrinfo(result) }
+    var ips: [String] = []
+    var ptr: UnsafeMutablePointer<addrinfo>? = first
+    while let ai = ptr {
+        if let sa = ai.pointee.ai_addr {
+            var host = [CChar](repeating: 0, count: 1025)
+            if getnameinfo(sa, ai.pointee.ai_addrlen, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let ip = String(cString: host)
+                if !ips.contains(ip) { ips.append(ip) }
+            }
+        }
+        ptr = ai.pointee.ai_next
+    }
+    return ips
+}
+
+func resolveTargets(_ targets: [String]) -> (ips: [String], unresolved: [String]) {
+    var seen = Set<String>()
+    var ips: [String] = []
+    var unresolved: [String] = []
+    for t in targets {
+        if isIPAddress(t) {
+            if !seen.contains(t) { seen.insert(t); ips.append(t) }
+            continue
+        }
+        let resolved = resolveDomain(t)
+        if resolved.isEmpty {
+            unresolved.append(t)
+            continue
+        }
+        for ip in resolved where !seen.contains(ip) {
+            seen.insert(ip)
+            ips.append(ip)
+        }
+    }
+    return (ips, unresolved)
 }
 
 // MARK: - CIDR sampling (official Cloudflare ranges only, same rules as cf-opt-ip)
@@ -284,6 +364,7 @@ func downloadSpeed(ip: String, port: Int, bytes: Int, timeout: TimeInterval) asy
 /// Nil if loss/latency caps are exceeded or the TLS handshake fails — an IP where
 /// TLS does not work is useless for a VLESS+WS+TLS node even if bare TCP connects.
 func probe(ip: String, config: ScanConfig) async -> IPResult? {
+    let custom = config.mode == .custom
     let timeout = Double(config.timeoutMs) / 1000.0
     let allowedFailures = Int(Double(config.lossCapPercent) / 100.0 * Double(config.probesPerIP))
     var latencies: [Double] = []
@@ -293,31 +374,36 @@ func probe(ip: String, config: ScanConfig) async -> IPResult? {
             latencies.append(lat)
         } else {
             failures += 1
-            if failures > allowedFailures { return nil }
+            if !custom && failures > allowedFailures { return nil }
         }
     }
     if latencies.isEmpty { return nil }
     let loss = Double(failures) / Double(max(1, config.probesPerIP)) * 100
     let avg = latencies.reduce(0, +) / Double(latencies.count)
-    if config.latencyCapMs > 0 && avg > Double(config.latencyCapMs) { return nil }
+    if !custom && config.latencyCapMs > 0 && avg > Double(config.latencyCapMs) { return nil }
     let minLat = latencies.min() ?? avg
     let variance = latencies.reduce(0) { $0 + ($1 - avg) * ($1 - avg) } / Double(latencies.count)
     let jitter = variance.squareRoot()
 
-    guard let resp = await httpsGet(ip: ip, port: config.port, sni: "speed.cloudflare.com",
-                                     host: "speed.cloudflare.com", path: "/cdn-cgi/trace") else {
+    // TLS handshake test. Required in scan mode; custom targets are kept
+    // even if trace fails, with colo/TLS left blank.
+    let resp = await httpsGet(ip: ip, port: config.port, sni: "speed.cloudflare.com",
+                              host: "speed.cloudflare.com", path: "/cdn-cgi/trace")
+    if resp == nil && !custom {
         return nil
     }
     var colo = ""
-    let text = String(decoding: resp.body, as: UTF8.self)
-    for line in text.split(separator: "\n") {
-        if line.hasPrefix("colo=") {
-            colo = String(line.dropFirst("colo=".count)).trimmingCharacters(in: .whitespaces)
-            break
+    if let resp {
+        let text = String(decoding: resp.body, as: UTF8.self)
+        for line in text.split(separator: "\n") {
+            if line.hasPrefix("colo=") {
+                colo = String(line.dropFirst("colo=".count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
         }
     }
     return IPResult(ip: ip, colo: colo, latencyMs: avg, minLatencyMs: minLat,
-                    jitterMs: jitter, lossPercent: loss, tlsMs: resp.handshakeMs)
+                    jitterMs: jitter, lossPercent: loss, tlsMs: resp?.handshakeMs)
 }
 
 /// SNI check: does this IP serve `domain` at `path`? Returns the HTTP status, nil on failure.
@@ -457,24 +543,45 @@ final class Optimizer: ObservableObject {
             progress = nil
         }
 
-        stageText = "官方网段"
-        statusText = "同步 Cloudflare 官方 IP 段…"
-        let cidrs: [String]
-        do {
-            cidrs = try await fetchCIDRs()
-        } catch {
-            if !Task.isCancelled {
-                errorText = "获取 IP 段失败：\(error.localizedDescription)"
+        let ips: [String]
+        if config.mode == .custom {
+            stageText = "解析目标"
+            statusText = "解析指定 IP / 域名…"
+            let targets = parseTargets(config.customTargets)
+            if targets.isEmpty {
+                errorText = "先填入指定 IP 或域名（每行一个）"
                 statusText = ""
                 stageText = ""
+                return
             }
-            return
+            let resolved = await Task.detached { resolveTargets(targets) }.value
+            if Task.isCancelled { return }
+            if resolved.ips.isEmpty {
+                errorText = "指定目标无法解析：\(resolved.unresolved.joined(separator: "、"))"
+                statusText = ""
+                stageText = ""
+                return
+            }
+            ips = resolved.ips
+        } else {
+            stageText = "官方网段"
+            statusText = "同步 Cloudflare 官方 IP 段…"
+            let cidrs: [String]
+            do {
+                cidrs = try await fetchCIDRs()
+            } catch {
+                if !Task.isCancelled {
+                    errorText = "获取 IP 段失败：\(error.localizedDescription)"
+                    statusText = ""
+                    stageText = ""
+                }
+                return
+            }
+            if Task.isCancelled { return }
+            ips = config.mode == .quick
+                ? sampleQuick(cidrs: cidrs, perCIDR: config.samplesPerRange)
+                : sampleFull(cidrs: cidrs)
         }
-        if Task.isCancelled { return }
-
-        let ips = config.mode == .quick
-            ? sampleQuick(cidrs: cidrs, perCIDR: config.samplesPerRange)
-            : sampleFull(cidrs: cidrs)
         candidateCount = ips.count
 
         stageText = "延迟测试"
@@ -503,7 +610,9 @@ final class Optimizer: ObservableObject {
         lowestLatencyMs = candidates.first?.latencyMs
 
         if candidates.isEmpty {
-            errorText = "没有可用 IP，放宽丢包/延迟上限或换个网络再试"
+            errorText = config.mode == .custom
+                ? "指定目标都连不上（TCP 探测全部失败），检查 IP/域名和探测端口"
+                : "没有可用 IP，放宽丢包/延迟上限或换个网络再试"
             statusText = ""
             stageText = ""
             return
@@ -515,7 +624,9 @@ final class Optimizer: ObservableObject {
             stageText = "域名验证"
             statusText = "验证域名 \(trimmedDomain)…"
             progress = nil
-            let toCheck = Array(candidates.prefix(max(1, config.validationCandidates)))
+            let toCheck = config.mode == .custom
+                ? candidates
+                : Array(candidates.prefix(max(1, config.validationCandidates)))
             let path = config.validationPath.isEmpty ? "/" : config.validationPath
             let checked: [IPResult] = await mapConcurrent(toCheck, limit: max(1, config.concurrency)) { cand in
                 var c = cand
@@ -523,12 +634,19 @@ final class Optimizer: ObservableObject {
                 return c
             }
             if Task.isCancelled { return }
-            validated = checked
-                .filter { sniPasses($0.sniStatus) }
-                .sorted { $0.latencyMs < $1.latencyMs }
-            validated = Array(validated.prefix(max(1, config.speedCandidates)))
+            if config.mode == .custom {
+                // Custom targets: annotate all, never filter them out.
+                validated = checked.sorted { $0.latencyMs < $1.latencyMs }
+            } else {
+                validated = checked
+                    .filter { sniPasses($0.sniStatus) }
+                    .sorted { $0.latencyMs < $1.latencyMs }
+                validated = Array(validated.prefix(max(1, config.speedCandidates)))
+            }
         } else {
-            validated = Array(candidates.prefix(max(1, config.speedCandidates)))
+            validated = config.mode == .custom
+                ? candidates
+                : Array(candidates.prefix(max(1, config.speedCandidates)))
         }
 
         if validated.isEmpty {
