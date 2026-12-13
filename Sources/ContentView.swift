@@ -6,6 +6,7 @@ struct ContentView: View {
     @State private var config = ScanConfig()
     @State private var copiedBest = false
     @State private var copiedList = false
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         NavigationView {
@@ -24,6 +25,14 @@ struct ContentView: View {
                 footerSection
             }
             .navigationTitle("CF优选")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { inputFocused = false }
+                }
+            }
+            .background(KeyboardDismissOnTap())
             .onAppear { optimizer.loadLastResult() }
         }
     }
@@ -38,6 +47,7 @@ struct ContentView: View {
                 }
             } else {
                 Button("开始测试") {
+                    inputFocused = false
                     copiedBest = false
                     copiedList = false
                     optimizer.start(config: config)
@@ -137,6 +147,7 @@ struct ContentView: View {
                             .padding(.leading, 5)
                     }
                     TextEditor(text: $config.customTargets)
+                        .focused($inputFocused)
                         .frame(minHeight: 96)
                         .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled(true)
@@ -163,6 +174,7 @@ struct ContentView: View {
                 Text("探测端口")
                 Spacer()
                 TextField("443", value: $config.port, format: .number)
+                    .focused($inputFocused)
                     .keyboardType(.numberPad)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 80)
@@ -179,6 +191,7 @@ struct ContentView: View {
                 Text("平均延迟上限")
                 Spacer()
                 TextField("0", value: $config.latencyCapMs, format: .number)
+                    .focused($inputFocused)
                     .keyboardType(.numberPad)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 80)
@@ -195,6 +208,7 @@ struct ContentView: View {
                     Text("验证域名")
                     Spacer()
                     TextField("example.com", text: $config.domain)
+                        .focused($inputFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .multilineTextAlignment(.trailing)
@@ -203,6 +217,7 @@ struct ContentView: View {
                     Text("验证路径")
                     Spacer()
                     TextField("/", text: $config.validationPath)
+                        .focused($inputFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .multilineTextAlignment(.trailing)
@@ -340,5 +355,69 @@ struct ContentView: View {
     private func copyTXT() {
         UIPasteboard.general.string = optimizer.results.map { $0.ip }.joined(separator: "\n")
         copiedList = true
+    }
+}
+
+
+/// Tap anywhere outside a text input to dismiss the keyboard, without
+/// blocking buttons, steppers, or toggles (cancelsTouchesInView = false).
+private struct KeyboardDismissOnTap: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        DispatchQueue.main.async {
+            context.coordinator.installIfNeeded(on: view.window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.installIfNeeded(on: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        if let tap = coordinator.recognizer {
+            coordinator.window?.removeGestureRecognizer(tap)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var window: UIWindow?
+        var recognizer: UITapGestureRecognizer?
+
+        func installIfNeeded(on window: UIWindow?) {
+            guard recognizer == nil, let window else { return }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.cancelsTouchesInView = false
+            tap.delegate = self
+            window.addGestureRecognizer(tap)
+            recognizer = tap
+            self.window = window
+        }
+
+        @objc func handleTap() {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                            to: nil, from: nil, for: nil)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            var view = touch.view
+            while let v = view {
+                if v is UITextField || v is UITextView {
+                    return false
+                }
+                view = v.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
     }
 }
