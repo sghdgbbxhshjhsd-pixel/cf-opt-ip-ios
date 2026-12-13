@@ -10,8 +10,6 @@ targets:
     sources:
       - Sources
       - Resources
-    info:
-      path: Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ssrrt.cfoptip
